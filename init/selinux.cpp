@@ -692,32 +692,58 @@ int SetupSelinux(char** argv) {
 
     boot_clock::time_point start_time = boot_clock::now();
 
-    SelinuxSetupKernelLogging();
-
-    // TODO(b/287206497): refactor into different headers to only include what we need.
-    if (IsMicrodroid()) {
-        LoadSelinuxPolicyMicrodroid();
-    } else {
-        LoadSelinuxPolicyAndroid();
-    }
-
-    SelinuxSetEnforcement();
-
-    if (IsMicrodroid() && android::virtualization::IsOpenDiceChangesFlagEnabled()) {
-        // We run restorecon of /microdroid_resources while we are still in kernel context to avoid
-        // granting init `tmpfs:file relabelfrom` capability.
-        const int flags = SELINUX_ANDROID_RESTORECON_RECURSE;
-        if (selinux_android_restorecon("/microdroid_resources", flags) == -1) {
-            PLOG(FATAL) << "restorecon of /microdroid_resources failed";
+    // droidless: if androidboot.selinux=disabled, skip policy load entirely.
+    // The kernel was booted with selinux=0; nothing to initialise here.
+    // Still must fall through to the execv(second_stage) at the end.
+    bool selinux_disabled = false;
+    {
+        std::string selinux_mode;
+        if (android::fs_mgr::GetKernelCmdline("androidboot.selinux", &selinux_mode) &&
+            selinux_mode == "disabled") {
+            LOG(INFO) << "droidless: selinux disabled on cmdline, skipping policy load";
+            selinux_disabled = true;
         }
     }
 
-    // We're in the kernel domain and want to transition to the init domain.  File systems that
-    // store SELabels in their xattrs, such as ext4 do not need an explicit restorecon here,
-    // but other file systems do.  In particular, this is needed for ramdisks such as the
-    // recovery image for A/B devices.
-    if (selinux_android_restorecon("/system/bin/init", 0) == -1) {
-        PLOG(FATAL) << "restorecon failed of /system/bin/init failed";
+    if (!selinux_disabled) {
+        SelinuxSetupKernelLogging();
+
+        // TODO(b/287206497): refactor into different headers to only include what we need.
+        if (IsMicrodroid()) {
+            LoadSelinuxPolicyMicrodroid();
+        } else {
+            LoadSelinuxPolicyAndroid();
+        }
+
+        SelinuxSetEnforcement();
+
+        // droidless: honour androidboot.selinux=permissive even when the
+        // vendor policy is loaded (Android normally decides via boot prop).
+        {
+            std::string selinux_mode;
+            if (android::fs_mgr::GetKernelCmdline("androidboot.selinux", &selinux_mode) &&
+                selinux_mode == "permissive") {
+                security_setenforce(0);
+                LOG(INFO) << "droidless: selinux forced permissive";
+            }
+        }
+
+        if (IsMicrodroid() && android::virtualization::IsOpenDiceChangesFlagEnabled()) {
+            // We run restorecon of /microdroid_resources while we are still in kernel context to avoid
+            // granting init `tmpfs:file relabelfrom` capability.
+            const int flags = SELINUX_ANDROID_RESTORECON_RECURSE;
+            if (selinux_android_restorecon("/microdroid_resources", flags) == -1) {
+                PLOG(FATAL) << "restorecon of /microdroid_resources failed";
+            }
+        }
+
+        // We're in the kernel domain and want to transition to the init domain.  File systems that
+        // store SELabels in their xattrs, such as ext4 do not need an explicit restorecon here,
+        // but other file systems do.  In particular, this is needed for ramdisks such as the
+        // recovery image for A/B devices.
+        if (selinux_android_restorecon("/system/bin/init", 0) == -1) {
+            PLOG(FATAL) << "restorecon failed of /system/bin/init failed";
+        }
     }
 
     setenv(kEnvSelinuxStartedAt, std::to_string(start_time.time_since_epoch().count()).c_str(), 1);
